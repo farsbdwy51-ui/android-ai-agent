@@ -1,0 +1,6 @@
+{
+  "name": "Android AI Agent",
+  "description": "وكيل ذكاء اصطناعي على الهاتف للتحكم التلقائي وتنفيذ المهام",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

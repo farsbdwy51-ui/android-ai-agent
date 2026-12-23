@@ -1,0 +1,18 @@
+<resources>
+    <string name="app_name">Android AI Agent</string>
+    <string name="agent_status_idle">الوكيل في وضع الاستعداد</string>
+    <string name="agent_status_running">الوكيل قيد التنفيذ...</string>
+    <string name="agent_status_paused">الوكيل متوقف مؤقتاً</string>
+    <string name="agent_status_waiting_confirm">بانتظار التأكيد (إجراء حساس)</string>
+    <string name="start_agent">بدء الوكيل</string>
+    <string name="stop_agent">إيقاف طارئ</string>
+    <string name="goal_hint">اكتب هدفك هنا (مثل: افتح الواتساب وابحث عن أحمد)...</string>
+    <string name="permissions_title">أذونات النظام المطلوبة</string>
+    <string name="accessibility_permission">خدمة إمكانية الوصول (Accessibility)</string>
+    <string name="overlay_permission">العرض فوق التطبيقات الأخرى (SYSTEM_ALERT_WINDOW)</string>
+    <string name="audio_permission">تسجيل الصوت للأوامر الصوتية (RECORD_AUDIO)</string>
+    <string name="notification_permission">الإشعارات (POST_NOTIFICATIONS)</string>
+    <string name="open_settings">فتح الإعدادات</string>
+    <string name="action_log_title">سجل إجراءات الوكيل</string>
+</resources>
+
