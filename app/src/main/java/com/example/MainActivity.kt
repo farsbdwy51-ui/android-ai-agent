@@ -48,6 +48,7 @@ import com.example.nova.ModelCatalog
 import com.example.nova.ModelTester
 import com.example.nova.NovaAgent
 import com.example.nova.NovaBus
+import com.example.nova.NovaService
 import com.example.nova.NovaSettings
 import com.example.nova.NovaState
 import com.example.nova.ScreenShareService
@@ -117,6 +118,10 @@ fun NovaChatScreen() {
             tick += 1
             delay(1500)
         }
+    }
+
+    LaunchedEffect(Unit) {
+        if (settings.background) NovaService.start(context)
     }
 
     val accOn = remember(tick) { accessibilityEnabled(context) }
@@ -510,6 +515,23 @@ private fun SettingsDialog(
     var message by remember { mutableStateOf("") }
     val testResults = remember { mutableStateMapOf<String, Pair<Boolean, String>>() }
     val testing = remember { mutableStateMapOf<String, Boolean>() }
+    val engineLocal = remember { NovaAgent.get(ctx) }
+    val voices = remember { engineLocal.arabicVoices() }
+    var speak by remember { mutableStateOf(settings.speakReplies) }
+    var backgroundOn by remember { mutableStateOf(settings.background) }
+    var voice by remember { mutableStateOf(settings.voiceName) }
+    var budget by remember { mutableStateOf(settings.stepBudget.toString()) }
+
+    fun voiceLabel(v: android.speech.tts.Voice): String {
+        val quality = when {
+            v.quality >= 500 -> "ممتاز"
+            v.quality >= 400 -> "عالي"
+            v.quality >= 300 -> "عادي"
+            else -> "ضعيف"
+        }
+        val net = if (v.isNetworkConnectionRequired) " • نت" else ""
+        return "${v.locale.toLanguageTag()} • $quality$net • ${v.name.substringAfterLast('#').take(20)}"
+    }
 
     AlertDialog(
         onDismissRequest = onClose,
@@ -517,7 +539,15 @@ private fun SettingsDialog(
             TextButton(onClick = {
                 settings.apiKey = apiKey
                 if (picked.isNotBlank()) settings.model = picked
-                NovaBus.say("nova", "الإعدادات اتحفظت. الموديل: ${if (picked.isBlank()) "لسه مش مختار" else picked}")
+                settings.speakReplies = speak
+                settings.background = backgroundOn
+                settings.stepBudget = budget.toIntOrNull() ?: settings.stepBudget
+                if (voice.isNotBlank()) engineLocal.setVoice(voice)
+                if (backgroundOn) NovaService.start(ctx) else NovaService.stop(ctx)
+                NovaBus.say(
+                    "nova",
+                    "الإعدادات اتحفظت. الموديل: ${if (picked.isBlank()) "لسه مش مختار" else picked}"
+                )
                 onClose()
             }) { Text("احفظ") }
         },
@@ -617,6 +647,56 @@ private fun SettingsDialog(
                 } else if (picked.isNotBlank()) {
                     Text("الموديل المختار دلوقتي: $picked", fontSize = 12.sp)
                 }
+
+                HorizontalDivider()
+                Text("الصوت", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("يرد بصوت", fontSize = 12.sp)
+                    Switch(checked = speak, onCheckedChange = { speak = it })
+                }
+                if (voices.isEmpty()) {
+                    Text("لسه مفيش أصوات عربية جاهزة على الجهاز. ثبّت Google TTS ونزّل صوت عربي.", fontSize = 11.sp)
+                } else {
+                    Text("اختار الصوت (${voices.size} صوت عربي متاح):", fontSize = 11.sp)
+                    voices.take(12).forEach { v ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(selected = voice == v.name, onClick = { voice = v.name })
+                            Text(voiceLabel(v), fontSize = 11.sp)
+                        }
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = {
+                        if (voice.isNotBlank()) engineLocal.setVoice(voice)
+                        settings.speakReplies = true
+                        engineLocal.testVoice()
+                    }) { Text("اختبر الصوت", fontSize = 12.sp) }
+                }
+
+                HorizontalDivider()
+                Text("الخلفية والتنفيذ", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("شغال دايمًا في الخلفية (إشعار ثابت)", fontSize = 12.sp)
+                    Switch(checked = backgroundOn, onCheckedChange = { backgroundOn = it })
+                }
+                OutlinedTextField(
+                    value = budget,
+                    onValueChange = { budget = it.filter { ch -> ch.isDigit() }.take(3) },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    label = { Text("أقصى عدد خطوات للمهمة (5 - 400)") }
+                )
 
                 HorizontalDivider()
                 Text("الأذونات", fontWeight = FontWeight.Bold, fontSize = 13.sp)
