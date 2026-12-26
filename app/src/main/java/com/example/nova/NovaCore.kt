@@ -213,7 +213,8 @@ class GeminiBrain(private val settings: NovaSettings) {
         foregroundLabel: String,
         isGame: Boolean,
         gameNotes: String?,
-        history: List<String>
+        history: List<String>,
+        screenBitmap: Bitmap? = null
     ): NovaAction {
         val key = settings.apiKey
         if (key.isBlank()) {
@@ -229,6 +230,9 @@ class GeminiBrain(private val settings: NovaSettings) {
                 appendLine("ملف اللعبة المحفوظ: $gameNotes")
             }
             appendLine()
+            if (screenBitmap != null) {
+                appendLine("مرفق مع الرسالة صورة حقيقية من شاشة الهاتف دلوقتي — استخدمها في فهم اللي ظاهر.")
+            }
             appendLine("شجرة الشاشة الحالية (كل عنصر مع حدوده bounds=[يسار,فوق][يمين,تحت] وأبعاد الشاشة):")
             appendLine(screenTree)
             appendLine()
@@ -255,10 +259,29 @@ class GeminiBrain(private val settings: NovaSettings) {
             appendLine(" \"reason\":\"سطر قصير\", \"verify\":\"\", \"risky\":false}")
         }
 
+        val parts = org.json.JSONArray().put(JSONObject().put("text", prompt))
+        if (screenBitmap != null) {
+            try {
+                val bos = java.io.ByteArrayOutputStream()
+                val width = 480
+                val height = (screenBitmap.height.toFloat() * width / screenBitmap.width.toInt())
+                    .toInt().coerceAtLeast(1)
+                val small = Bitmap.createScaledBitmap(screenBitmap, width, height, true)
+                small.compress(Bitmap.CompressFormat.JPEG, 60, bos)
+                val base64 = android.util.Base64.encodeToString(bos.toByteArray(), android.util.Base64.NO_WRAP)
+                parts.put(JSONObject().put("inlineData", JSONObject().apply {
+                    put("mimeType", "image/jpeg")
+                    put("data", base64)
+                }))
+            } catch (e: Exception) {
+                Log.w("NOVA", "could not attach screenshot", e)
+            }
+        }
+
         val body = JSONObject().apply {
             put("contents", org.json.JSONArray().put(JSONObject().apply {
                 put("role", "user")
-                put("parts", org.json.JSONArray().put(JSONObject().put("text", prompt)))
+                put("parts", parts)
             }))
             put("generationConfig", JSONObject().apply {
                 put("temperature", 0.2)
@@ -398,8 +421,9 @@ class NovaEngine(context: Context) {
             val isGame = GameCatalog.isGame(appContext, pkg)
             val notes = settings.gameProfile(pkg)
 
+            val frame = NovaBus.screen.value
             val action = withContext(Dispatchers.IO) {
-                brain.nextAction(goal, tree, pkg, label, isGame, notes, history)
+                brain.nextAction(goal, tree, pkg, label, isGame, notes, history, frame)
             }
 
             if (NovaBus.stopRequested) break
