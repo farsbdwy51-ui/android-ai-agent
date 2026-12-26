@@ -165,8 +165,14 @@ object GameCatalog {
         if (pkg.isBlank()) return false
         return try {
             val pm = context.packageManager
+            val info = pm.getApplicationInfo(pkg, 0)
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O &&
+                info.category == android.content.pm.ApplicationInfo.CATEGORY_GAME
+            ) {
+                return true
+            }
             val intent = android.content.Intent(android.content.Intent.ACTION_MAIN).apply {
-                addCategory(android.content.Intent.CATEGORY_GAME)
+                addCategory("android.intent.category.GAME")
                 setPackage(pkg)
             }
             pm.queryIntentActivities(intent, 0).isNotEmpty()
