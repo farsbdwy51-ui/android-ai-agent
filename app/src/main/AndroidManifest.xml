@@ -44,11 +44,6 @@
         </service>
 
         <service
-            android:name=".service.FloatingAgentService"
-            android:exported="false"
-            android:foregroundServiceType="specialUse" />
-
-        <service
             android:name=".nova.ScreenShareService"
             android:exported="false"
             android:foregroundServiceType="mediaProjection" />
