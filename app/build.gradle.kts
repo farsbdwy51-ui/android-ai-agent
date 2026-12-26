@@ -16,8 +16,8 @@ android {
     applicationId = "com.nova.ai.agent"
     minSdk = 24
     targetSdk = 37
-    versionCode = 5
-    versionName = "2.2"
+    versionCode = 6
+    versionName = "2.2.1"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
