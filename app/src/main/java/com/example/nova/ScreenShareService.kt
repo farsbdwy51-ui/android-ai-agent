@@ -41,11 +41,11 @@ object TouchFx {
     @Volatile var view: TouchOverlayView? = null
 
     fun tap(x: Float, y: Float) {
-        view?.addFx(TouchOverlayView.Fx(x, y, TouchOverlayView.KIND_TAP, null))
+        view?.moveCursorAndTap(x, y)
     }
 
     fun swipe(x1: Float, y1: Float, x2: Float, y2: Float) {
-        view?.addFx(TouchOverlayView.Fx(x1, y1, TouchOverlayView.KIND_SWIPE, "$x2,$y2"))
+        view?.moveCursorAndSwipe(x1, y1, x2, y2)
     }
 
     fun label(text: String) {
@@ -66,6 +66,44 @@ class TouchOverlayView(context: Context) : View(context) {
     data class Fx(val x: Float, val y: Float, val kind: Int, val data: String?, val start: Long = System.currentTimeMillis())
 
     private val items = ArrayList<Fx>()
+    private var pointerX = -1f
+    private var pointerY = -1f
+    private var animFromX = 0f
+    private var animFromY = 0f
+    private var animToX = 0f
+    private var animToY = 0f
+    private var animStart = 0L
+    private var animating = false
+    private var pendingTap = false
+    private var pendingSwipe: String? = null
+
+    fun moveCursorAndTap(x: Float, y: Float) {
+        startMove(x, y, tap = true, swipe = null)
+    }
+
+    fun moveCursorAndSwipe(x1: Float, y1: Float, x2: Float, y2: Float) {
+        if (pointerX < 0f) {
+            pointerX = x1
+            pointerY = y1
+        }
+        startMove(x2, y2, tap = false, swipe = "$x1,$y1")
+    }
+
+    private fun startMove(x: Float, y: Float, tap: Boolean, swipe: String?) {
+        if (pointerX < 0f) {
+            pointerX = x
+            pointerY = y
+        }
+        animFromX = pointerX
+        animFromY = pointerY
+        animToX = x
+        animToY = y
+        animStart = System.currentTimeMillis()
+        animating = true
+        pendingTap = tap
+        pendingSwipe = swipe
+        invalidate()
+    }
     private val circlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#FF3D7BFF") }
     private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
     private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -74,6 +112,12 @@ class TouchOverlayView(context: Context) : View(context) {
         style = Paint.Style.STROKE
     }
     private val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#E6111827") }
+    private val cursorFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#FF3D7BFF") }
+    private val cursorRing = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        style = Paint.Style.STROKE
+        strokeWidth = 4f
+    }
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
         textSize = 34f
@@ -91,6 +135,36 @@ class TouchOverlayView(context: Context) : View(context) {
         val snapshot: List<Fx> = synchronized(items) {
             items.removeAll { now - it.start > LIFE_MS }
             ArrayList(items)
+        }
+
+        if (animating) {
+            val t = ((now - animStart).toFloat() / 320f).coerceIn(0f, 1f)
+            val eased = t * t * (3f - 2f * t)
+            pointerX = animFromX + (animToX - animFromX) * eased
+            pointerY = animFromY + (animToY - animFromY) * eased
+            if (t >= 1f) {
+                animating = false
+                pointerX = animToX
+                pointerY = animToY
+                if (pendingTap) {
+                    synchronized(items) { items.add(Fx(pointerX, pointerY, KIND_TAP, null)) }
+                }
+                pendingSwipe?.let { data ->
+                    val parts = data.split(",")
+                    if (parts.size == 2) {
+                        val sx = parts[0].toFloatOrNull() ?: pointerX
+                        val sy = parts[1].toFloatOrNull() ?: pointerY
+                        synchronized(items) { items.add(Fx(sx, sy, KIND_SWIPE, "$pointerX,$pointerY")) }
+                    }
+                }
+                pendingTap = false
+                pendingSwipe = null
+            }
+        }
+
+        if (pointerX >= 0f) {
+            canvas.drawCircle(pointerX, pointerY, 22f, cursorFill)
+            canvas.drawCircle(pointerX, pointerY, 22f, cursorRing)
         }
 
         for (fx in snapshot) {
@@ -126,7 +200,7 @@ class TouchOverlayView(context: Context) : View(context) {
             }
         }
 
-        if (snapshot.isNotEmpty()) postInvalidateOnAnimation()
+        if (snapshot.isNotEmpty() || animating) postInvalidateOnAnimation()
     }
 }
 
