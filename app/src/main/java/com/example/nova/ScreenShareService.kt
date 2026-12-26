@@ -88,10 +88,9 @@ class TouchOverlayView(context: Context) : View(context) {
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val now = System.currentTimeMillis()
-        val snapshot: List<Fx>
-        synchronized(items) {
+        val snapshot: List<Fx> = synchronized(items) {
             items.removeAll { now - it.start > LIFE_MS }
-            snapshot = ArrayList(items)
+            ArrayList(items)
         }
 
         for (fx in snapshot) {
