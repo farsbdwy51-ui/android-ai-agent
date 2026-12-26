@@ -29,6 +29,9 @@ enum class NovaState { IDLE, RUNNING, WAITING, DONE, ERROR, STOPPED }
 /** سطر في سجل التنفيذ */
 data class NovaLog(val id: Long, val kind: String, val text: String)
 
+/** رسالة في الشات: user / nova / action / error */
+data class ChatMsg(val id: Long, val role: String, val text: String, val time: Long = System.currentTimeMillis())
+
 /**
  * الحالة المشتركة بين الواجهة والخدمة والمحرك (بدون أي اتصال سحابي).
  */
@@ -37,6 +40,7 @@ object NovaBus {
 
     val state = MutableStateFlow(NovaState.IDLE)
     val logs = MutableStateFlow<List<NovaLog>>(emptyList())
+    val chat = MutableStateFlow<List<ChatMsg>>(emptyList())
     val screen = MutableStateFlow<Bitmap?>(null)
     val sharing = MutableStateFlow(false)
     val currentGoal = MutableStateFlow("")
@@ -47,6 +51,12 @@ object NovaBus {
     @Volatile var stopRequested: Boolean = false
     @Volatile var approved: Boolean = false
     @Volatile var denied: Boolean = false
+
+    fun say(role: String, text: String) {
+        if (text.isBlank()) return
+        seq += 1
+        chat.value = (chat.value + ChatMsg(seq, role, text)).takeLast(200)
+    }
 
     fun log(kind: String, text: String) {
         seq += 1
@@ -76,7 +86,7 @@ class NovaSettings(context: Context) {
         set(value) = sp.edit().putString("api_key", value.trim()).apply()
 
     var model: String
-        get() = sp.getString("model", "gemini-3.5-flash-lite") ?: "gemini-3.5-flash-lite"
+        get() = sp.getString("model", "") ?: ""
         set(value) = sp.edit().putString("model", value.trim()).apply()
 
     var speakReplies: Boolean
@@ -192,6 +202,46 @@ object GameCatalog {
     }
 }
 
+/** قائمة الموديلات المتاحة للمفتاح نفسه — مفيش اسم موديل ثابت جوه التطبيق. */
+object ModelCatalog {
+    private val http = OkHttpClient.Builder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(40, TimeUnit.SECONDS)
+        .build()
+
+    fun fetch(apiKey: String): List<String> {
+        if (apiKey.isBlank()) return emptyList()
+        val url = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=200&key=$apiKey"
+        return try {
+            http.newCall(Request.Builder().url(url).get().build()).execute().use { response ->
+                val body = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    NovaBus.log("ERR", "مش قادر أجيب قائمة الموديلات (${response.code}). راجع المفتاح.")
+                    return emptyList()
+                }
+                val array = JSONObject(body).optJSONArray("models") ?: return emptyList()
+                val out = ArrayList<String>()
+                for (i in 0 until array.length()) {
+                    val item = array.optJSONObject(i) ?: continue
+                    val name = item.optString("name").removePrefix("models/")
+                    val methods = item.optJSONArray("supportedGenerationMethods")
+                    var supports = false
+                    if (methods != null) {
+                        for (j in 0 until methods.length()) {
+                            if (methods.optString(j) == "generateContent") supports = true
+                        }
+                    }
+                    if (supports && name.isNotBlank()) out.add(name)
+                }
+                out.sorted()
+            }
+        } catch (e: Exception) {
+            NovaBus.log("ERR", "مشكلة شبكة وأنا بجيب الموديلات: ${e.message ?: "خطأ"}")
+            emptyList()
+        }
+    }
+}
+
 /**
  * عقل NOVA: نداء مباشر لـ Gemini REST بمفتاح المستخدم المحفوظ على الجهاز.
  * لا يوجد أي مفتاح داخل التطبيق أو الريبو.
@@ -221,28 +271,23 @@ class GeminiBrain(private val settings: NovaSettings) {
             return NovaAction(type = "ask", reason = "مفتاح Gemini مش متسجل. اكتبه في الإعدادات جوه التطبيق.")
         }
 
+        val model = settings.model
+        if (model.isBlank()) {
+            return NovaAction(type = "ask", reason = "اختار موديل من الإعدادات الأول (المفتاح بيجيب قائمة الموديلات).")
+        }
+
         val prompt = buildPrompt(goal, screenTree, foregroundPkg, foregroundLabel, isGame, gameNotes, history, screenBitmap != null)
         val withImage = buildParts(prompt, screenBitmap)
         val textOnly = org.json.JSONArray().put(JSONObject().put("text", prompt))
 
         val attempts = ArrayList<Pair<String, org.json.JSONArray>>()
-        attempts.add(Pair(settings.model, withImage))
-        if (screenBitmap != null) attempts.add(Pair(settings.model, textOnly))
-        for (fallback in listOf("gemini-3.5-flash-lite", "gemini-helium", "gemini-3.8-flash")) {
-            if (fallback != settings.model) attempts.add(Pair(fallback, textOnly))
-        }
+        attempts.add(Pair(model, withImage))
+        if (screenBitmap != null) attempts.add(Pair(model, textOnly))
 
         var lastError = "مش قادر أوصل لنموذج Gemini."
         for (attempt in attempts) {
-            val model = attempt.first
-            val parts = attempt.second
-            val result = call(key, model, parts)
-            if (result.first) {
-                if (model != settings.model) {
-                    NovaBus.log("WARN", "الموديل ${settings.model} مش متاح، اشتغلت على $model.")
-                }
-                return parseAction(result.second)
-            }
+            val result = call(key, attempt.first, attempt.second)
+            if (result.first) return parseAction(result.second)
             lastError = result.second
         }
         NovaBus.log("ERR", lastError)
@@ -412,6 +457,7 @@ class NovaEngine(context: Context) {
         NovaBus.denied = false
         NovaBus.pendingConfirm.value = null
         NovaBus.currentGoal.value = clean
+        NovaBus.say("user", clean)
         job = scope.launch { runLoop(clean) }
     }
 
@@ -440,6 +486,10 @@ class NovaEngine(context: Context) {
         }
         if (settings.apiKey.isBlank()) {
             fail("مفتاح Gemini مش متسجل. اكتبه في الإعدادات جوه التطبيق الأول.")
+            return
+        }
+        if (settings.model.isBlank()) {
+            fail("اختار موديل من الإعدادات الأول: حط المفتاح، اضغط جِب الموديلات، واختار واحد.")
             return
         }
 
@@ -473,6 +523,7 @@ class NovaEngine(context: Context) {
             }
             if (action.type == "ask") {
                 NovaBus.state.value = NovaState.WAITING
+                NovaBus.say("nova", action.reason.ifBlank { "محتاج قرار منك." })
                 NovaBus.log("WARN", action.reason.ifBlank { "محتاج قرار منك." })
                 if (settings.speakReplies) speaker.speak(action.reason)
                 return
@@ -480,6 +531,7 @@ class NovaEngine(context: Context) {
             if (action.risky) {
                 NovaBus.pendingConfirm.value = action
                 NovaBus.state.value = NovaState.WAITING
+                NovaBus.say("nova", "خطوة محتاجة موافقتك: ${action.reason.ifBlank { action.type }}")
                 NovaBus.log("WARN", "خطوة محتاجة موافقتك: ${action.reason.ifBlank { action.type }}")
                 if (!awaitApproval()) {
                     NovaBus.log("WARN", "اتلغت الخطوة الخطيرة.")
@@ -508,6 +560,7 @@ class NovaEngine(context: Context) {
                 }
             )
             NovaBus.log(if (ok) "OK" else "WARN", history.last())
+            NovaBus.say(if (ok) "action" else "error", history.last())
         }
 
         if (NovaBus.stopRequested) {
@@ -587,12 +640,14 @@ class NovaEngine(context: Context) {
     private fun fail(message: String) {
         NovaBus.state.value = NovaState.ERROR
         NovaBus.log("ERR", message)
+        NovaBus.say("error", message)
     }
 
     private fun finish(message: String) {
         NovaBus.state.value = NovaState.DONE
         NovaBus.currentStep.value = ""
         NovaBus.log("OK", message)
+        NovaBus.say("nova", message)
         if (settings.speakReplies) speaker.speak(message)
     }
 }
