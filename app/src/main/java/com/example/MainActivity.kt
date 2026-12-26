@@ -45,6 +45,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.app.NotificationManagerCompat
 import com.example.nova.ChatMsg
 import com.example.nova.ModelCatalog
+import com.example.nova.ModelTester
 import com.example.nova.NovaAgent
 import com.example.nova.NovaBus
 import com.example.nova.NovaSettings
@@ -507,6 +508,8 @@ private fun SettingsDialog(
     var models by remember { mutableStateOf<List<String>>(emptyList()) }
     var loading by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
+    val testResults = remember { mutableStateMapOf<String, Pair<Boolean, String>>() }
+    val testing = remember { mutableStateMapOf<String, Boolean>() }
 
     AlertDialog(
         onDismissRequest = onClose,
@@ -572,16 +575,43 @@ private fun SettingsDialog(
                 }
                 if (models.isNotEmpty()) {
                     Text("الموديل المختار: ${if (picked.isBlank()) "مفيش" else picked}", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    Text("دوس "اختبر" على أي موديل عشان تعرف شغال بمفتاحك ولا لأ.", fontSize = 11.sp)
                     models.forEach { model ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            RadioButton(
-                                selected = picked == model,
-                                onClick = { picked = model }
-                            )
-                            Text(model, fontSize = 12.sp)
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                RadioButton(
+                                    selected = picked == model,
+                                    onClick = { picked = model }
+                                )
+                                Text(model, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                                TextButton(
+                                    enabled = testing[model] != true && apiKey.isNotBlank(),
+                                    onClick = {
+                                        testing[model] = true
+                                        scope.launch {
+                                            val result = withContext(Dispatchers.IO) {
+                                                ModelTester.test(apiKey, model)
+                                            }
+                                            testResults[model] = result
+                                            testing[model] = false
+                                        }
+                                    }
+                                ) {
+                                    Text(if (testing[model] == true) "بيختبر…" else "اختبر", fontSize = 11.sp)
+                                }
+                            }
+                            val result = testResults[model]
+                            if (result != null) {
+                                Text(
+                                    if (result.first) "✓ شغال: ${result.second}" else "✗ ${result.second}",
+                                    fontSize = 11.sp,
+                                    color = if (result.first) Color(0xFF2E7D32) else MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.padding(start = 8.dp, bottom = 4.dp)
+                                )
+                            }
                         }
                     }
                 } else if (picked.isNotBlank()) {
