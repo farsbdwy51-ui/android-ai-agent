@@ -76,7 +76,7 @@ class NovaSettings(context: Context) {
         set(value) = sp.edit().putString("api_key", value.trim()).apply()
 
     var model: String
-        get() = sp.getString("model", "gemini-2.5-flash") ?: "gemini-2.5-flash"
+        get() = sp.getString("model", "gemini-3.5-flash-lite") ?: "gemini-3.5-flash-lite"
         set(value) = sp.edit().putString("model", value.trim()).apply()
 
     var speakReplies: Boolean
@@ -221,63 +221,99 @@ class GeminiBrain(private val settings: NovaSettings) {
             return NovaAction(type = "ask", reason = "مفتاح Gemini مش متسجل. اكتبه في الإعدادات جوه التطبيق.")
         }
 
-        val prompt = buildString {
-            appendLine("أنت NOVA AI، وكيل تحكم حقيقي في هاتف أندرويد.")
-            appendLine("هدف المستخدم: $goal")
-            appendLine("التطبيق الظاهر دلوقتي: $foregroundLabel ($foregroundPkg)")
-            appendLine("هل هو لعبة؟ ${if (isGame) "أيوه" else "لأ"}")
-            if (!gameNotes.isNullOrBlank()) {
-                appendLine("ملف اللعبة المحفوظ: $gameNotes")
-            }
-            appendLine()
-            if (screenBitmap != null) {
-                appendLine("مرفق مع الرسالة صورة حقيقية من شاشة الهاتف دلوقتي — استخدمها في فهم اللي ظاهر.")
-            }
-            appendLine("شجرة الشاشة الحالية (كل عنصر مع حدوده bounds=[يسار,فوق][يمين,تحت] وأبعاد الشاشة):")
-            appendLine(screenTree)
-            appendLine()
-            if (history.isNotEmpty()) {
-                appendLine("آخر الخطوات ونتيجتها:")
-                history.takeLast(8).forEach { appendLine("- $it") }
-                appendLine()
-            }
-            appendLine("قواعد إلزامية:")
-            appendLine("1) نفّذ خطوة واحدة فقط في كل رد، هي أفضل خطوة تالية. متكلمش كتير.")
-            appendLine("2) لو فيه عنصر واضح بنص، استخدم tapText بالنص الظاهر بالحرف.")
-            appendLine("3) لو مفيش نص واضح، استخدم tap بإحداثيات نسبة من 0 إلى 1 (x,y) بالنسبة لعرض وطول الشاشة.")
-            appendLine("4) للكتابة: اضغط على الحقل الأول (tapText) وبعدين type.")
-            appendLine("5) لو الهدف خلص فعلاً: type=\"done\".")
-            appendLine("6) لو محتاج قرار من المستخدم: type=\"ask\" واكتب السؤال في reason.")
-            appendLine("7) أي خطوة خطيرة (حذف، دفع فلوس، إرسال رسالة، إلغاء تثبيت، تغيير كلمة سر): risky=true.")
-            appendLine("8) في الألعاب التنافسية أونلاين: ممنوع أي غش أو تجاوز لمكافحة الغش. العب بقواعد اللعبة فقط.")
-            appendLine("9) لو التطبيق مش بيسمح بالتحكم (لعبة كانفس بدون عناصر وصفية): متدّعيش إنك بتتحكم، اطلب من المستخدم يفعّل تحكم اللمس للعبة أو قول إن ده مش متاح.")
-            appendLine("10) ضع في verify نص متوقع ظهوره بعد نجاح الخطوة (أو سيبها فاضية).")
-            appendLine()
-            appendLine("رد بـ JSON فقط، بدون أي شرح خارجه، بالشكل:")
-            appendLine("{\"type\":\"tap|tapText|type|swipe|scroll|openApp|openUrl|home|back|recents|wait|ask|done\",")
-            appendLine(" \"text\":\"\", \"x\":0.0, \"y\":0.0, \"x2\":0.0, \"y2\":0.0,")
-            appendLine(" \"reason\":\"سطر قصير\", \"verify\":\"\", \"risky\":false}")
+        val prompt = buildPrompt(goal, screenTree, foregroundPkg, foregroundLabel, isGame, gameNotes, history, screenBitmap != null)
+        val withImage = buildParts(prompt, screenBitmap)
+        val textOnly = org.json.JSONArray().put(JSONObject().put("text", prompt))
+
+        val attempts = ArrayList<Pair<String, org.json.JSONArray>>()
+        attempts.add(Pair(settings.model, withImage))
+        if (screenBitmap != null) attempts.add(Pair(settings.model, textOnly))
+        for (fallback in listOf("gemini-3.5-flash-lite", "gemini-helium", "gemini-3.8-flash")) {
+            if (fallback != settings.model) attempts.add(Pair(fallback, textOnly))
         }
 
+        var lastError = "مش قادر أوصل لنموذج Gemini."
+        for (attempt in attempts) {
+            val model = attempt.first
+            val parts = attempt.second
+            val result = call(key, model, parts)
+            if (result.first) {
+                if (model != settings.model) {
+                    NovaBus.log("WARN", "الموديل ${settings.model} مش متاح، اشتغلت على $model.")
+                }
+                return parseAction(result.second)
+            }
+            lastError = result.second
+        }
+        NovaBus.log("ERR", lastError)
+        return NovaAction(type = "ask", reason = lastError)
+    }
+
+    private fun buildPrompt(
+        goal: String,
+        screenTree: String,
+        foregroundPkg: String,
+        foregroundLabel: String,
+        isGame: Boolean,
+        gameNotes: String?,
+        history: List<String>,
+        hasImage: Boolean
+    ): String = buildString {
+        appendLine("أنت NOVA AI، وكيل تحكم حقيقي في هاتف أندرويد.")
+        appendLine("هدف المستخدم: $goal")
+        appendLine("التطبيق الظاهر دلوقتي: $foregroundLabel ($foregroundPkg)")
+        appendLine("هل هو لعبة؟ ${if (isGame) "أيوه" else "لأ"}")
+        if (!gameNotes.isNullOrBlank()) appendLine("ملف اللعبة المحفوظ: $gameNotes")
+        if (hasImage) appendLine("مرفق مع الرسالة صورة حقيقية من شاشة الهاتف دلوقتي — استخدمها في فهم اللي ظاهر.")
+        appendLine()
+        appendLine("شجرة الشاشة الحالية (كل عنصر مع حدوده bounds=[يسار,فوق][يمين,تحت] وأبعاد الشاشة):")
+        appendLine(screenTree)
+        appendLine()
+        if (history.isNotEmpty()) {
+            appendLine("آخر الخطوات ونتيجتها:")
+            history.takeLast(8).forEach { appendLine("- $it") }
+            appendLine()
+        }
+        appendLine("قواعد إلزامية:")
+        appendLine("1) نفّذ خطوة واحدة فقط في كل رد، هي أفضل خطوة تالية. متكلمش كتير.")
+        appendLine("2) لو فيه عنصر واضح بنص، استخدم tapText بالنص الظاهر بالحرف.")
+        appendLine("3) لو مفيش نص واضح، استخدم tap بإحداثيات نسبة من 0 إلى 1 (x,y) بالنسبة لعرض وطول الشاشة.")
+        appendLine("4) للكتابة: اضغط على الحقل الأول (tapText) وبعدين type.")
+        appendLine("5) لو الهدف خلص فعلاً: type=\"done\".")
+        appendLine("6) لو محتاج قرار من المستخدم: type=\"ask\" واكتب السؤال في reason.")
+        appendLine("7) أي خطوة خطيرة (حذف، دفع فلوس، إرسال رسالة، إلغاء تثبيت، تغيير كلمة سر): risky=true.")
+        appendLine("8) في الألعاب التنافسية أونلاين: ممنوع أي غش أو تجاوز لمكافحة الغش. العب بقواعد اللعبة فقط.")
+        appendLine("9) لو التطبيق مش بيسمح بالتحكم (لعبة كانفس بدون عناصر وصفية): متدّعيش إنك بتتحكم، قول إن ده مش متاح أو اطلب تفعيل تحكم اللمس.")
+        appendLine("10) ضع في verify نص متوقع ظهوره بعد نجاح الخطوة (أو سيبها فاضية).")
+        appendLine()
+        appendLine("رد بـ JSON فقط، بدون أي شرح خارجه، بالشكل:")
+        appendLine("{\"type\":\"tap|tapText|type|swipe|scroll|openApp|openUrl|home|back|recents|wait|ask|done\",")
+        appendLine(" \"text\":\"\", \"x\":0.0, \"y\":0.0, \"x2\":0.0, \"y2\":0.0,")
+        appendLine(" \"reason\":\"سطر قصير\", \"verify\":\"\", \"risky\":false}")
+    }
+
+    private fun buildParts(prompt: String, screenBitmap: Bitmap?): org.json.JSONArray {
         val parts = org.json.JSONArray().put(JSONObject().put("text", prompt))
-        if (screenBitmap != null) {
-            try {
-                val bos = java.io.ByteArrayOutputStream()
-                val width = 480
-                val height = (screenBitmap.height.toFloat() * width / screenBitmap.width.toInt())
-                    .toInt().coerceAtLeast(1)
-                val small = Bitmap.createScaledBitmap(screenBitmap, width, height, true)
-                small.compress(Bitmap.CompressFormat.JPEG, 60, bos)
-                val base64 = android.util.Base64.encodeToString(bos.toByteArray(), android.util.Base64.NO_WRAP)
-                parts.put(JSONObject().put("inlineData", JSONObject().apply {
-                    put("mimeType", "image/jpeg")
-                    put("data", base64)
-                }))
-            } catch (e: Exception) {
-                Log.w("NOVA", "could not attach screenshot", e)
-            }
+        if (screenBitmap == null) return parts
+        try {
+            val bos = java.io.ByteArrayOutputStream()
+            val width = 480
+            val height = (screenBitmap.height.toFloat() * width / screenBitmap.width.toInt())
+                .toInt().coerceAtLeast(1)
+            val small = Bitmap.createScaledBitmap(screenBitmap, width, height, true)
+            small.compress(Bitmap.CompressFormat.JPEG, 60, bos)
+            val base64 = android.util.Base64.encodeToString(bos.toByteArray(), android.util.Base64.NO_WRAP)
+            parts.put(JSONObject().put("inlineData", JSONObject().apply {
+                put("mimeType", "image/jpeg")
+                put("data", base64)
+            }))
+        } catch (e: Exception) {
+            Log.w("NOVA", "could not attach screenshot", e)
         }
+        return parts
+    }
 
+    private fun call(key: String, model: String, parts: org.json.JSONArray): Pair<Boolean, String> {
         val body = JSONObject().apply {
             put("contents", org.json.JSONArray().put(JSONObject().apply {
                 put("role", "user")
@@ -288,36 +324,38 @@ class GeminiBrain(private val settings: NovaSettings) {
                 put("responseMimeType", "application/json")
             })
         }
-
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/${settings.model}:generateContent?key=$key"
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$key"
         val request = Request.Builder().url(url).post(body.toString().toRequestBody(json)).build()
-
         return try {
             http.newCall(request).execute().use { response ->
                 val raw = response.body?.string().orEmpty()
-                if (!response.isSuccessful) {
-                    val msg = when (response.code) {
-                        400 -> "المفتاح أو الموديل مش مقبول (400). راجع المفتاح واسم الموديل."
-                        403 -> "المفتاح مرفوض (403). اتأكد إن Gemini API مفعّل على المفتاح."
-                        429 -> "الحد المجاني خلص دلوقتي (429). استنى شوية أو جرّب موديل أخف."
-                        else -> "خطأ من Gemini (${response.code})."
+                if (response.isSuccessful) {
+                    val text = JSONObject(raw)
+                        .optJSONArray("candidates")
+                        ?.optJSONObject(0)
+                        ?.optJSONObject("content")
+                        ?.optJSONArray("parts")
+                        ?.optJSONObject(0)
+                        ?.optString("text")
+                        .orEmpty()
+                    if (text.isBlank()) {
+                        Pair(false, "رد فاضي من النموذج ($model). جرّب تاني.")
+                    } else {
+                        Pair(true, text)
                     }
-                    NovaBus.log("ERR", msg)
-                    return NovaAction(type = "ask", reason = msg)
+                } else {
+                    val message = when (response.code) {
+                        400 -> "المفتاح أو الموديل مش مقبول (400) على $model. راجع المفتاح واسم الموديل."
+                        403 -> "المفتاح مرفوض (403). اتأكد إن Gemini API مفعّل على المفتاح."
+                        404 -> "الموديل $model مش موجود (404)."
+                        429 -> "الحد المجاني خلص دلوقتي (429) على $model. استنى دقيقة وجرّب تاني."
+                        else -> "خطأ من Gemini (${response.code}) على $model."
+                    }
+                    Pair(false, message)
                 }
-                val text = JSONObject(raw)
-                    .optJSONArray("candidates")
-                    ?.optJSONObject(0)
-                    ?.optJSONObject("content")
-                    ?.optJSONArray("parts")
-                    ?.optJSONObject(0)
-                    ?.optString("text")
-                    .orEmpty()
-                parseAction(text)
             }
         } catch (e: Exception) {
-            NovaBus.log("ERR", "مش قادر أوصل لـ Gemini: ${e.message ?: "خطأ شبكة"}")
-            NovaAction(type = "ask", reason = "مشكلة شبكة مع Gemini. جرّب تاني.")
+            Pair(false, "مش قادر أوصل لـ Gemini: ${e.message ?: "خطأ شبكة"}")
         }
     }
 
