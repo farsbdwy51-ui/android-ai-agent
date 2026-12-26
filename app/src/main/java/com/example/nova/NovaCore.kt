@@ -2,6 +2,12 @@ package com.example.nova
 
 import android.content.Context
 import android.content.Intent
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.speech.tts.TextToSpeech
@@ -49,6 +55,7 @@ object NovaBus {
     val currentStep = MutableStateFlow("")
     val foregroundApp = MutableStateFlow("")
     val pendingConfirm = MutableStateFlow<NovaAction?>(null)
+    val voiceState = MutableStateFlow("idle")
 
     @Volatile var stopRequested: Boolean = false
     @Volatile var approved: Boolean = false
@@ -126,8 +133,32 @@ class NovaSettings(context: Context) {
         (sp.getString("tasks", "") ?: "").split("\n").filter { it.isNotBlank() }
 
     fun addTaskMemory(line: String) {
-        val all = (taskMemory() + line).takeLast(10)
+        val all = (taskMemory() + line).takeLast(40)
         sp.edit().putString("tasks", all.joinToString("\n")).apply()
+    }
+
+    /** ملخص الذاكرة اللي بيتحط في تفكير الوكيل. */
+    fun memoryDigest(): String {
+        val tasks = taskMemory().takeLast(8)
+        val apps = gamePackages()
+            .mapNotNull { pkg -> gameProfile(pkg)?.let { "$pkg => ${it.take(90)}" } }
+            .take(8)
+        val sb = StringBuilder()
+        if (tasks.isNotEmpty()) sb.append("أوامر سابقة: ").append(tasks.joinToString(" | ")).append('\n')
+        if (apps.isNotEmpty()) sb.append("ملاحظات تطبيقات: ").append(apps.joinToString(" | ")).append('\n')
+        sb.append("تفضيلات: ")
+        sb.append(if (speakReplies) "بيرد بالصوت" else "بيرد بالكتابة")
+        if (voiceName.isNotBlank()) sb.append(" • الصوت المختار: ").append(voiceName.substringAfterLast('#'))
+        return sb.toString()
+    }
+
+    fun memoryCount(): Int = taskMemory().size + gamePackages().size
+
+    fun clearMemory() {
+        val editor = sp.edit()
+        editor.remove("tasks")
+        sp.all.keys.filter { it.startsWith("game_") }.toList().forEach { editor.remove(it) }
+        editor.apply()
     }
 }
 
@@ -175,6 +206,24 @@ class NovaSpeaker(context: Context) {
         if (status != TextToSpeech.SUCCESS) {
             Log.w("NOVA", "TTS not available")
             return
+        }
+        try {
+            tts?.setOnUtteranceProgressListener(object : android.speech.tts.UtteranceProgressListener() {
+                override fun onStart(utteranceId: String?) {
+                    NovaBus.voiceState.value = "speaking"
+                }
+
+                override fun onDone(utteranceId: String?) {
+                    NovaBus.voiceState.value = "idle"
+                }
+
+                @Deprecated("Deprecated in Java")
+                override fun onError(utteranceId: String?) {
+                    NovaBus.voiceState.value = "idle"
+                }
+            })
+        } catch (e: Exception) {
+            Log.w("NOVA", "utterance listener failed", e)
         }
         try {
             val result = tts?.setLanguage(Locale("ar", "EG"))
@@ -238,6 +287,14 @@ class NovaSpeaker(context: Context) {
         } catch (e: Exception) {
             Log.w("NOVA", "TTS speak failed", e)
         }
+    }
+
+    fun stop() {
+        try {
+            tts?.stop()
+        } catch (_: Exception) {
+        }
+        NovaBus.voiceState.value = "idle"
     }
 
     fun release() {
@@ -505,6 +562,12 @@ class GeminiBrain(private val settings: NovaSettings) {
         appendLine("شجرة الشاشة الحالية (كل عنصر مع حدوده bounds=[يسار,فوق][يمين,تحت] وأبعاد الشاشة):")
         appendLine(screenTree)
         appendLine()
+        val digest = settings.memoryDigest()
+        if (digest.isNotBlank()) {
+            appendLine("ذاكرة الجهاز (استخدمها تفهم الطلبات العامة وتفضيلات المستخدم):")
+            appendLine(digest)
+            appendLine()
+        }
         if (history.isNotEmpty()) {
             appendLine("آخر الخطوات ونتيجتها:")
             history.takeLast(8).forEach { appendLine("- $it") }
@@ -622,6 +685,116 @@ class GeminiBrain(private val settings: NovaSettings) {
 }
 
 /**
+ * وضع الصوت المستمر: يسمع، ينفذ، يرد بصوت، ويرجع يسمع تاني من غير ما تلمس حاجة.
+ */
+class NovaVoiceLoop(
+    private val context: Context,
+    private val onCommand: (String) -> Unit
+) {
+    private val main = Handler(Looper.getMainLooper())
+    private var recognizer: SpeechRecognizer? = null
+    private var running = false
+    private var restartDelay = 500L
+    private var restartTask: Runnable? = null
+
+    private val listener = object : RecognitionListener {
+        override fun onReadyForSpeech(params: Bundle?) {
+            NovaBus.voiceState.value = "listening"
+        }
+
+        override fun onBeginningOfSpeech() {
+            try {
+                NovaAgent.get(context).stopSpeaking()
+            } catch (_: Exception) {
+            }
+        }
+
+        override fun onRmsChanged(rmsdB: Float) {}
+
+        override fun onBufferReceived(buffer: ByteArray?) {}
+
+        override fun onEndOfSpeech() {}
+
+        override fun onError(error: Int) {
+            scheduleRestart()
+        }
+
+        override fun onResults(results: Bundle?) {
+            val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+            restartDelay = 500L
+            if (!text.isNullOrBlank()) {
+                NovaBus.voiceState.value = "thinking"
+                onCommand(text)
+            }
+            main.postDelayed({ listen() }, 700)
+        }
+
+        override fun onPartialResults(partialResults: Bundle?) {}
+
+        override fun onEvent(eventType: Int, params: Bundle?) {}
+    }
+
+    fun start() {
+        if (running) return
+        running = true
+        main.post { listen() }
+    }
+
+    fun stop() {
+        running = false
+        main.post {
+            restartTask?.let { main.removeCallbacks(it) }
+            restartTask = null
+            try {
+                recognizer?.stopListening()
+                recognizer?.destroy()
+            } catch (_: Exception) {
+            }
+            recognizer = null
+            NovaBus.voiceState.value = "idle"
+        }
+    }
+
+    fun isRunning(): Boolean = running
+
+    private fun listen() {
+        if (!running) return
+        if (!SpeechRecognizer.isRecognitionAvailable(context)) {
+            NovaBus.say("error", "مفيش خدمة تعرّف كلام على الجهاز. ثبّت تطبيق Google.")
+            running = false
+            return
+        }
+        try {
+            if (recognizer == null) {
+                recognizer = SpeechRecognizer.createSpeechRecognizer(context).also {
+                    it.setRecognitionListener(listener)
+                }
+            }
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ar-EG")
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            }
+            recognizer?.startListening(intent)
+            NovaBus.voiceState.value = "listening"
+        } catch (e: Exception) {
+            scheduleRestart()
+        }
+    }
+
+    private fun scheduleRestart() {
+        if (!running) return
+        NovaBus.voiceState.value = "idle"
+        restartTask?.let { main.removeCallbacks(it) }
+        val task = Runnable { listen() }
+        restartTask = task
+        main.postDelayed(task, restartDelay)
+        restartDelay = (restartDelay * 2).coerceAtMost(8000L)
+    }
+}
+
+/**
  * محرك التنفيذ: يقرأ الشاشة، يسأل النموذج عن خطوة، ينفذها، يتحقق، ويكرر.
  */
 class NovaEngine(context: Context) {
@@ -679,6 +852,8 @@ class NovaEngine(context: Context) {
     fun setVoice(name: String) = speaker.setVoice(name)
 
     fun testVoice() = speaker.speak("أهلاً يا فارس، أنا نوفا، جاهز لأوامرك.")
+
+    fun stopSpeaking() = speaker.stop()
 
     fun release() {
         try {
