@@ -242,6 +242,60 @@ object ModelCatalog {
     }
 }
 
+/** اختبار موديل واحد بطلب حقيقي صغير — نتيجة صريحة: شغال أو الخطأ نفسه. */
+object ModelTester {
+    private val http = OkHttpClient.Builder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
+        .build()
+
+    private val jsonType = "application/json; charset=utf-8".toMediaType()
+
+    fun test(apiKey: String, model: String): Pair<Boolean, String> {
+        if (apiKey.isBlank()) return Pair(false, "مفيش مفتاح.")
+        if (model.isBlank()) return Pair(false, "مفيش موديل.")
+        val body = JSONObject().apply {
+            put("contents", org.json.JSONArray().put(JSONObject().apply {
+                put("role", "user")
+                put("parts", org.json.JSONArray().put(JSONObject().put("text", "اكتب كلمة: تمام")))
+            }))
+            put("generationConfig", JSONObject().apply {
+                put("temperature", 0.0)
+                put("maxOutputTokens", 32)
+            })
+        }
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey"
+        return try {
+            http.newCall(Request.Builder().url(url).post(body.toString().toRequestBody(jsonType)).build())
+                .execute().use { response ->
+                    val raw = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) {
+                        val message = when (response.code) {
+                            400 -> "مرفوض (400): المفتاح أو الموديل مش مناسب"
+                            403 -> "ممنوع (403): المفتاح مش مفعّل عليه Gemini API"
+                            404 -> "الموديل مش موجود (404)"
+                            429 -> "الحد المجاني خلص (429)"
+                            else -> "خطأ من السيرفر (${response.code})"
+                        }
+                        Pair(false, message)
+                    } else {
+                        val text = JSONObject(raw)
+                            .optJSONArray("candidates")
+                            ?.optJSONObject(0)
+                            ?.optJSONObject("content")
+                            ?.optJSONArray("parts")
+                            ?.optJSONObject(0)
+                            ?.optString("text")
+                            .orEmpty()
+                        if (text.isBlank()) Pair(false, "رد فاضي من الموديل") else Pair(true, text.trim().take(60))
+                    }
+                }
+        } catch (e: Exception) {
+            Pair(false, "مشكلة شبكة: ${e.message ?: "خطأ"}")
+        }
+    }
+}
+
 /**
  * عقل NOVA: نداء مباشر لـ Gemini REST بمفتاح المستخدم المحفوظ على الجهاز.
  * لا يوجد أي مفتاح داخل التطبيق أو الريبو.
