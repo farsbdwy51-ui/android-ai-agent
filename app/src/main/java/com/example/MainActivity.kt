@@ -18,11 +18,14 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Mic
-import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Send
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -40,14 +43,18 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.app.NotificationManagerCompat
-import com.example.nova.GameCatalog
+import com.example.nova.ChatMsg
+import com.example.nova.ModelCatalog
 import com.example.nova.NovaAgent
 import com.example.nova.NovaBus
 import com.example.nova.NovaSettings
 import com.example.nova.NovaState
 import com.example.nova.ScreenShareService
 import com.example.ui.theme.MyApplicationTheme
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
 
@@ -61,7 +68,7 @@ class MainActivity : ComponentActivity() {
                         modifier = Modifier.fillMaxSize(),
                         color = MaterialTheme.colorScheme.background
                     ) {
-                        NovaDashboard()
+                        NovaChatScreen()
                     }
                 }
             }
@@ -81,30 +88,27 @@ private fun accessibilityEnabled(context: Context): Boolean {
     }
 }
 
-private fun overlayEnabled(context: Context): Boolean = Settings.canDrawOverlays(context)
-
 private fun notificationsEnabled(context: Context): Boolean =
     NotificationManagerCompat.from(context).areNotificationsEnabled()
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun NovaDashboard() {
+fun NovaChatScreen() {
     val context = LocalContext.current
     val settings = remember { NovaSettings(context) }
     val engine = remember { NovaAgent.get(context) }
+    val scope = rememberCoroutineScope()
 
     val state by NovaBus.state.collectAsState()
-    val logs by NovaBus.logs.collectAsState()
+    val chat by NovaBus.chat.collectAsState()
     val screen by NovaBus.screen.collectAsState()
     val sharing by NovaBus.sharing.collectAsState()
     val pending by NovaBus.pendingConfirm.collectAsState()
     val currentStep by NovaBus.currentStep.collectAsState()
-    val foreground by NovaBus.foregroundApp.collectAsState()
 
-    var command by remember { mutableStateOf("") }
-    var apiKey by remember { mutableStateOf(settings.apiKey) }
-    var modelName by remember { mutableStateOf(settings.model) }
-    var gameNotes by remember { mutableStateOf("") }
+    var input by remember { mutableStateOf("") }
+    var showSettings by remember { mutableStateOf(false) }
+    var showScreen by remember { mutableStateOf(true) }
     var tick by remember { mutableStateOf(0) }
 
     LaunchedEffect(Unit) {
@@ -115,14 +119,16 @@ fun NovaDashboard() {
     }
 
     val accOn = remember(tick) { accessibilityEnabled(context) }
-    val overlayOn = remember(tick) { overlayEnabled(context) }
+    val overlayOn = remember(tick) { Settings.canDrawOverlays(context) }
     val notifOn = remember(tick) { notificationsEnabled(context) }
-    val fgLabel = remember(foreground) { GameCatalog.label(context, foreground) }
-    val fgIsGame = remember(foreground) { GameCatalog.isGame(context, foreground) }
+    val listState = rememberLazyListState()
 
-    LaunchedEffect(foreground) {
-        if (foreground.isNotBlank()) {
-            gameNotes = settings.gameProfile(foreground) ?: ""
+    LaunchedEffect(chat.size, pending) {
+        if (chat.isNotEmpty()) {
+            try {
+                listState.animateScrollToItem((chat.size - 1).coerceAtLeast(0))
+            } catch (_: Exception) {
+            }
         }
     }
 
@@ -138,7 +144,7 @@ fun NovaDashboard() {
                 context.startService(intent)
             }
         } else {
-            NovaBus.log("WARN", "موافقة مشاركة الشاشة اتلغت.")
+            NovaBus.say("nova", "مشاركة الشاشة اتلغت. من غيرها مش هشوف صورة الشاشة ولا هرسم مؤشرات الحركة.")
         }
     }
 
@@ -147,8 +153,7 @@ fun NovaDashboard() {
     ) { result ->
         val spoken = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
         if (!spoken.isNullOrBlank()) {
-            command = spoken
-            NovaBus.log("INFO", "سمعت: $spoken")
+            input = spoken
         }
     }
 
@@ -161,17 +166,37 @@ fun NovaDashboard() {
         try {
             voiceLauncher.launch(intent)
         } catch (e: Exception) {
-            NovaBus.log("ERR", "مفيش خدمة تحويل كلام على الجهاز. استخدم الكتابة.")
+            NovaBus.say("error", "مفيش خدمة تحويل كلام على الجهاز. اكتب الأمر.")
         }
     }
 
     fun startSharing() {
         try {
-            val manager = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as android.media.projection.MediaProjectionManager
+            val manager = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE)
+                as android.media.projection.MediaProjectionManager
             projectionLauncher.launch(manager.createScreenCaptureIntent())
         } catch (e: Exception) {
-            NovaBus.log("ERR", "مش قادر أفتح طلب مشاركة الشاشة: ${e.message ?: "خطأ"}")
+            NovaBus.say("error", "مش قادر أفتح طلب مشاركة الشاشة: ${e.message ?: "خطأ"}")
         }
+    }
+
+    fun send() {
+        val text = input.trim()
+        if (text.isEmpty()) return
+        input = ""
+        if (settings.apiKey.isBlank()) {
+            NovaBus.say("user", text)
+            NovaBus.say("error", "محتاج مفتاح Gemini الأول. افتح الإعدادات وحط المفتاح، وبعدها اختار موديل.")
+            showSettings = true
+            return
+        }
+        if (settings.model.isBlank()) {
+            NovaBus.say("user", text)
+            NovaBus.say("error", "اختار موديل من الإعدادات الأول.")
+            showSettings = true
+            return
+        }
+        engine.start(text)
     }
 
     val stateLabel = when (state) {
@@ -194,20 +219,35 @@ fun NovaDashboard() {
         topBar = {
             TopAppBar(
                 title = {
-                    Column {
-                        Text("NOVA AI", fontWeight = FontWeight.Bold, fontSize = 20.sp)
-                        Text("وكيل تحكم حقيقي على الموبايل", fontSize = 11.sp)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("NOVA AI", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                        Spacer(Modifier.width(8.dp))
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(20.dp))
+                                .background(stateColor)
+                                .padding(horizontal = 10.dp, vertical = 3.dp)
+                        ) {
+                            Text(stateLabel, color = Color.White, fontSize = 11.sp)
+                        }
                     }
                 },
                 actions = {
-                    Box(
-                        modifier = Modifier
-                            .padding(end = 12.dp)
-                            .clip(RoundedCornerShape(20.dp))
-                            .background(stateColor)
-                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                    FilledIconButton(
+                        onClick = {
+                            engine.stop("إيقاف طارئ")
+                            context.startService(ScreenShareService.stopIntent(context))
+                        },
+                        colors = IconButtonDefaults.filledIconButtonColors(
+                            containerColor = MaterialTheme.colorScheme.error,
+                            contentColor = Color.White
+                        )
                     ) {
-                        Text(stateLabel, color = Color.White, fontSize = 12.sp)
+                        Icon(Icons.Default.Stop, contentDescription = "إيقاف طارئ")
+                    }
+                    Spacer(Modifier.width(4.dp))
+                    IconButton(onClick = { showSettings = true }) {
+                        Icon(Icons.Default.Settings, contentDescription = "الإعدادات")
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -215,342 +255,366 @@ fun NovaDashboard() {
                     titleContentColor = MaterialTheme.colorScheme.onPrimaryContainer
                 )
             )
+        },
+        bottomBar = {
+            Surface(tonalElevation = 4.dp) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 6.dp)
+                        .imePadding(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    FilledIconButton(onClick = { startVoice() }) {
+                        Icon(Icons.Default.Mic, contentDescription = "اتكلم")
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    OutlinedTextField(
+                        value = input,
+                        onValueChange = { input = it },
+                        modifier = Modifier.weight(1f),
+                        maxLines = 3,
+                        placeholder = { Text("اكتب أمرك…", fontSize = 13.sp) }
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    FilledIconButton(
+                        onClick = { send() },
+                        enabled = input.isNotBlank()
+                    ) {
+                        Icon(Icons.Default.Send, contentDescription = "إرسال")
+                    }
+                }
+            }
         }
     ) { padding ->
-        LazyColumn(
+        Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .padding(horizontal = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-            contentPadding = PaddingValues(vertical = 12.dp)
         ) {
-            // 1) الشاشة المباشرة
-            item {
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.padding(12.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text("الشاشة المباشرة", fontWeight = FontWeight.Bold)
-                            Text(
-                                if (sharing) "بتشارك" else "مقفولة",
-                                color = if (sharing) Color(0xFF2E7D32) else MaterialTheme.colorScheme.error,
-                                fontSize = 12.sp
-                            )
-                        }
-                        Spacer(Modifier.height(8.dp))
-                        val bmp = screen
-                        if (bmp != null) {
-                            Image(
-                                bitmap = bmp.asImageBitmap(),
-                                contentDescription = "الشاشة المباشرة",
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(max = 380.dp)
-                                    .clip(RoundedCornerShape(10.dp)),
-                                contentScale = ContentScale.Fit
-                            )
-                        } else {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(140.dp)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(MaterialTheme.colorScheme.surfaceVariant),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    "لما تشغّل مشاركة الشاشة، هتشوف هنا اللي الوكيل بيعمله لحظة بلحظة",
-                                    fontSize = 12.sp,
-                                    modifier = Modifier.padding(16.dp)
-                                )
-                            }
-                        }
-                        Spacer(Modifier.height(8.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(
-                                onClick = { startSharing() },
-                                modifier = Modifier.weight(1f),
-                                enabled = !sharing
-                            ) { Text("ابدأ مشاركة الشاشة") }
-                            OutlinedButton(
-                                onClick = {
-                                    context.startService(ScreenShareService.stopIntent(context))
-                                },
-                                modifier = Modifier.weight(1f),
-                                enabled = sharing
-                            ) { Text("إيقاف المشاركة") }
-                        }
-                    }
-                }
-            }
-
-            // 2) الأمر + الإيقاف الطارئ
-            item {
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.padding(12.dp)) {
-                        Text("الأمر", fontWeight = FontWeight.Bold)
-                        Spacer(Modifier.height(8.dp))
-                        OutlinedTextField(
-                            value = command,
-                            onValueChange = { command = it },
-                            modifier = Modifier.fillMaxWidth(),
-                            placeholder = { Text("مثال: افتح يوتيوب وابحث عن قرآن") },
-                            maxLines = 3
-                        )
-                        Spacer(Modifier.height(8.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(
-                                onClick = {
-                                    if (command.isNotBlank()) {
-                                        engine.start(command)
-                                        NovaBus.log("INFO", "أمر جديد: $command")
-                                    }
-                                },
-                                modifier = Modifier.weight(1f),
-                                enabled = state != NovaState.RUNNING
-                            ) {
-                                Icon(Icons.Default.PlayArrow, contentDescription = null)
-                                Spacer(Modifier.width(4.dp))
-                                Text("نفّذ")
-                            }
-                            OutlinedButton(
-                                onClick = { startVoice() },
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Icon(Icons.Default.Mic, contentDescription = null)
-                                Spacer(Modifier.width(4.dp))
-                                Text("اتكلم")
-                            }
-                            Button(
-                                onClick = {
-                                    engine.stop("إيقاف طارئ")
-                                    context.startService(ScreenShareService.stopIntent(context))
-                                },
-                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
-                            ) {
-                                Icon(Icons.Default.Stop, contentDescription = null)
-                                Spacer(Modifier.width(4.dp))
-                                Text("إيقاف")
-                            }
-                        }
-                        if (currentStep.isNotBlank()) {
-                            Spacer(Modifier.height(6.dp))
-                            Text(currentStep, fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
-                        }
-                    }
-                }
-            }
-
-            // 3) تأكيد خطوة خطيرة
-            val confirm = pending
-            if (confirm != null) {
-                item {
-                    Card(
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer)
-                    ) {
-                        Column(modifier = Modifier.padding(12.dp)) {
-                            Text("خطوة محتاجة موافقتك", fontWeight = FontWeight.Bold)
-                            Spacer(Modifier.height(4.dp))
-                            Text(confirm.reason.ifBlank { confirm.type }, fontSize = 13.sp)
-                            Spacer(Modifier.height(8.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Button(onClick = { NovaBus.approve() }) { Text("موافق") }
-                                OutlinedButton(onClick = { NovaBus.deny() }) { Text("إلغاء") }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 4) الأذونات
-            item {
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.padding(12.dp)) {
-                        Text("الأذونات", fontWeight = FontWeight.Bold)
-                        Spacer(Modifier.height(6.dp))
-                        PermissionRow(
-                            title = "خدمة إمكانية الوصول (التحكم)",
-                            granted = accOn,
-                            onEnable = {
-                                context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                            }
-                        )
-                        PermissionRow(
-                            title = "العرض فوق التطبيقات (المؤشرات)",
-                            granted = overlayOn,
-                            onEnable = {
-                                context.startActivity(
-                                    Intent(
-                                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                        Uri.parse("package:${context.packageName}")
-                                    )
-                                )
-                            }
-                        )
-                        PermissionRow(
-                            title = "الإشعارات",
-                            granted = notifOn,
-                            onEnable = {
-                                val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
-                                    .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
-                                context.startActivity(intent)
-                            }
-                        )
-                    }
-                }
-            }
-
-            // 5) مفتاح النموذج
-            item {
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.padding(12.dp)) {
-                        Text("مفتاح Gemini (على جهازك فقط)", fontWeight = FontWeight.Bold)
-                        Spacer(Modifier.height(6.dp))
-                        OutlinedTextField(
-                            value = apiKey,
-                            onValueChange = { apiKey = it },
-                            modifier = Modifier.fillMaxWidth(),
-                            singleLine = true,
-                            visualTransformation = PasswordVisualTransformation(),
-                            placeholder = { Text("AIza...") }
-                        )
-                        Spacer(Modifier.height(6.dp))
-                        OutlinedTextField(
-                            value = modelName,
-                            onValueChange = { modelName = it },
-                            modifier = Modifier.fillMaxWidth(),
-                            singleLine = true,
-                            label = { Text("الموديل") }
-                        )
-                        Spacer(Modifier.height(8.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(
-                                onClick = {
-                                    settings.apiKey = apiKey
-                                    settings.model = modelName
-                                    NovaBus.log("OK", "اتحفظ المفتاح على الجهاز.")
-                                }
-                            ) { Text("احفظ") }
-                            OutlinedButton(
-                                onClick = {
-                                    context.startActivity(
-                                        Intent(Intent.ACTION_VIEW, Uri.parse("https://aistudio.google.com/apikey"))
-                                    )
-                                }
-                            ) { Text("هات مفتاح") }
-                        }
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            "المفتاح بيتخزن جوه التطبيق على تليفونك بس، ومش بيتبعت لأي حد غير جوجل. ولو مشاركة الشاشة شغالة، صورة من الشاشة بتتبعت لجوجل مع الأمر عشان الوكيل يشوف اللي ظاهر.",
-                            fontSize = 11.sp
-                        )
-                    }
-                }
-            }
-
-            // 6) وضع الألعاب
-            item {
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.padding(12.dp)) {
-                        Text("وضع الألعاب", fontWeight = FontWeight.Bold)
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            if (foreground.isBlank()) "التطبيق الحالي: -" else "التطبيق الحالي: $fgLabel ($foreground)",
-                            fontSize = 12.sp
-                        )
-                        Text(
-                            if (fgIsGame) "متصنّف: لعبة" else "متصنّف: مش لعبة",
-                            fontSize = 12.sp
-                        )
-                        Spacer(Modifier.height(6.dp))
-                        OutlinedTextField(
-                            value = gameNotes,
-                            onValueChange = { gameNotes = it },
-                            modifier = Modifier.fillMaxWidth(),
-                            label = { Text("ملاحظات اللعبة (تتحفظ لكل لعبة)") },
-                            maxLines = 2
-                        )
-                        Spacer(Modifier.height(6.dp))
-                        Button(
-                            onClick = {
-                                if (foreground.isNotBlank()) {
-                                    settings.saveGameProfile(foreground, gameNotes)
-                                    NovaBus.log("OK", "اتحفظ ملف اللعبة لـ $fgLabel")
-                                }
-                            },
-                            enabled = foreground.isNotBlank()
-                        ) { Text("احفظ ملف اللعبة") }
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            "NOVA بيتحكم في اللعبة بالعناصر اللي اللعبة بتعرضها فعلاً. الألعاب اللي شغالة على Canvas من غير عناصر وصفية مش هينفع يتحكم فيها، وهيقولك كده بصراحة. وفي الألعاب التنافسية أونلاين مفيش غش ومفيش تجاوز لمكافحة الغش.",
-                            fontSize = 11.sp
-                        )
-                    }
-                }
-            }
-
-            // 7) السجل
-            item {
-                Text("سجل التنفيذ", fontWeight = FontWeight.Bold)
-            }
-            val shown = logs.takeLast(40)
-            if (shown.isEmpty()) {
-                item {
-                    Text("مفيش خطوات لسه.", fontSize = 12.sp)
-                }
-            }
-            items(shown) { line ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.Top
+            if (!accOn || !overlayOn) {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)
                 ) {
-                    Icon(
-                        imageVector = if (line.kind == "OK") Icons.Default.CheckCircle else Icons.Default.PlayArrow,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                        tint = when (line.kind) {
-                            "OK" -> Color(0xFF2E7D32)
-                            "ERR" -> Color(0xFFC62828)
-                            "WARN" -> Color(0xFFEF6C00)
-                            else -> MaterialTheme.colorScheme.primary
-                        }
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(line.text, fontSize = 12.sp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            when {
+                                !accOn && !overlayOn -> "محتاج تفعّل: إمكانية الوصول + العرض فوق التطبيقات"
+                                !accOn -> "محتاج تفعّل خدمة إمكانية الوصول"
+                                else -> "محتاج تفعّل العرض فوق التطبيقات"
+                            },
+                            fontSize = 12.sp,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = { showSettings = true }) { Text("فعّل") }
+                    }
                 }
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(onClick = { showScreen = !showScreen }) {
+                    Text(if (showScreen) "إخفاء الشاشة" else "إظهار الشاشة", fontSize = 12.sp)
+                }
+                Spacer(Modifier.weight(1f))
+                Text(
+                    if (sharing) "الشاشة بتتشارك" else "الشاشة مش بتتشارك",
+                    fontSize = 11.sp,
+                    color = if (sharing) Color(0xFF2E7D32) else MaterialTheme.colorScheme.error
+                )
+                Spacer(Modifier.width(6.dp))
+                TextButton(onClick = {
+                    if (sharing) {
+                        context.startService(ScreenShareService.stopIntent(context))
+                    } else {
+                        startSharing()
+                    }
+                }) {
+                    Text(if (sharing) "إيقاف المشاركة" else "ابدأ المشاركة", fontSize = 12.sp)
+                }
+            }
+
+            if (showScreen) {
+                val bmp = screen
+                if (bmp != null) {
+                    Image(
+                        bitmap = bmp.asImageBitmap(),
+                        contentDescription = "الشاشة المباشرة",
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 190.dp)
+                            .padding(horizontal = 8.dp)
+                            .clip(RoundedCornerShape(10.dp)),
+                        contentScale = ContentScale.Fit
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(80.dp)
+                            .padding(horizontal = 8.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("لما تشغّل مشاركة الشاشة، هتشوف هنا اللي الوكيل بيعمله", fontSize = 11.sp)
+                    }
+                }
+            }
+
+            LazyColumn(
+                state = listState,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                contentPadding = PaddingValues(vertical = 8.dp)
+            ) {
+                if (chat.isEmpty()) {
+                    item {
+                        Bubble(
+                            ChatMsg(
+                                id = -1,
+                                role = "nova",
+                                text = "أنا NOVA. اكتب أمرك أو دوس المايك وقولي عايز إيه — وأنا هنفذه على الموبايل وأوريك كل خطوة."
+                            )
+                        )
+                    }
+                }
+                items(chat) { msg -> Bubble(msg) }
+                val confirm = pending
+                if (confirm != null) {
+                    item {
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer)
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp)) {
+                                Text("خطوة محتاجة موافقتك", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                Text(confirm.reason.ifBlank { confirm.type }, fontSize = 12.sp)
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(onClick = { NovaBus.approve() }) { Text("موافق") }
+                                    OutlinedButton(onClick = { NovaBus.deny() }) { Text("إلغاء") }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (currentStep.isNotBlank()) {
+                    item {
+                        Text(
+                            currentStep,
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(start = 6.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if (showSettings) {
+        SettingsDialog(
+            settings = settings,
+            accOn = accOn,
+            overlayOn = overlayOn,
+            notifOn = notifOn,
+            onClose = { showSettings = false },
+            onOpenAccessibility = {
+                context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            },
+            onOpenOverlay = {
+                context.startActivity(
+                    Intent(
+                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:${context.packageName}")
+                    )
+                )
+            },
+            onOpenNotifications = {
+                context.startActivity(
+                    Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                        .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                )
+            },
+            scope = scope
+        )
+    }
+}
+
+@Composable
+private fun Bubble(msg: ChatMsg) {
+    val isUser = msg.role == "user"
+    val color = when (msg.role) {
+        "user" -> MaterialTheme.colorScheme.primaryContainer
+        "error" -> MaterialTheme.colorScheme.errorContainer
+        "action" -> MaterialTheme.colorScheme.surfaceVariant
+        else -> MaterialTheme.colorScheme.secondaryContainer
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = if (isUser) Arrangement.Start else Arrangement.End
+    ) {
+        Surface(
+            color = color,
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.widthIn(max = 300.dp)
+        ) {
+            Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                if (msg.role == "action" || msg.role == "error") {
+                    Text(
+                        if (msg.role == "action") "خطوة" else "خطأ",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                Text(msg.text, fontSize = if (msg.role == "action") 12.sp else 14.sp)
             }
         }
     }
 }
 
 @Composable
-private fun PermissionRow(title: String, granted: Boolean, onEnable: () -> Unit) {
+private fun SettingsDialog(
+    settings: NovaSettings,
+    accOn: Boolean,
+    overlayOn: Boolean,
+    notifOn: Boolean,
+    onClose: () -> Unit,
+    onOpenAccessibility: () -> Unit,
+    onOpenOverlay: () -> Unit,
+    onOpenNotifications: () -> Unit,
+    scope: kotlinx.coroutines.CoroutineScope
+) {
+    val ctx = LocalContext.current
+    var apiKey by remember { mutableStateOf(settings.apiKey) }
+    var picked by remember { mutableStateOf(settings.model) }
+    var models by remember { mutableStateOf<List<String>>(emptyList()) }
+    var loading by remember { mutableStateOf(false) }
+    var message by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onClose,
+        confirmButton = {
+            TextButton(onClick = {
+                settings.apiKey = apiKey
+                if (picked.isNotBlank()) settings.model = picked
+                NovaBus.say("nova", "الإعدادات اتحفظت. الموديل: ${if (picked.isBlank()) "لسه مش مختار" else picked}")
+                onClose()
+            }) { Text("احفظ") }
+        },
+        dismissButton = {
+            TextButton(onClick = onClose) { Text("قفل") }
+        },
+        title = { Text("الإعدادات", fontWeight = FontWeight.Bold) },
+        text = {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 430.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("مفتاح Gemini (بيتخزن على جهازك فقط)", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                OutlinedTextField(
+                    value = apiKey,
+                    onValueChange = { apiKey = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    placeholder = { Text("AIza...") }
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = {
+                            loading = true
+                            message = ""
+                            scope.launch {
+                                val list = withContext(Dispatchers.IO) { ModelCatalog.fetch(apiKey) }
+                                models = list
+                                loading = false
+                                message = if (list.isEmpty()) {
+                                    "مفيش موديلات رجعت. راجع المفتاح والنت."
+                                } else {
+                                    "لاقيت ${list.size} موديل. اختار واحد."
+                                }
+                            }
+                        },
+                        enabled = !loading && apiKey.isNotBlank()
+                    ) { Text(if (loading) "بيجيب…" else "جِب الموديلات") }
+                    OutlinedButton(
+                        onClick = {
+                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://aistudio.google.com/apikey"))
+                            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            try {
+                                ctx.startActivity(intent)
+                            } catch (_: Exception) {
+                            }
+                        }
+                    ) { Text("هات مفتاح") }
+                }
+                if (message.isNotBlank()) {
+                    Text(message, fontSize = 11.sp)
+                }
+                if (models.isNotEmpty()) {
+                    Text("الموديل المختار: ${if (picked.isBlank()) "مفيش" else picked}", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    models.forEach { model ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = picked == model,
+                                onClick = { picked = model }
+                            )
+                            Text(model, fontSize = 12.sp)
+                        }
+                    }
+                } else if (picked.isNotBlank()) {
+                    Text("الموديل المختار دلوقتي: $picked", fontSize = 12.sp)
+                }
+
+                HorizontalDivider()
+                Text("الأذونات", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                PermissionLine("خدمة إمكانية الوصول", accOn, onOpenAccessibility)
+                PermissionLine("العرض فوق التطبيقات", overlayOn, onOpenOverlay)
+                PermissionLine("الإشعارات", notifOn, onOpenNotifications)
+                HorizontalDivider()
+                Text(
+                    "لو مشاركة الشاشة شغالة، صورة من الشاشة بتتبعت لجوجل مع الأمر عشان الوكيل يشوف اللي ظاهر. المفتاح والصورة مش بيتبعتوا لأي حد تاني.",
+                    fontSize = 11.sp
+                )
+            }
+        }
+    )
+}
+
+@Composable
+private fun PermissionLine(title: String, granted: Boolean, onEnable: () -> Unit) {
     Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 4.dp),
+        modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Icon(
-                imageVector = Icons.Default.CheckCircle,
-                contentDescription = null,
-                modifier = Modifier.size(16.dp),
-                tint = if (granted) Color(0xFF2E7D32) else MaterialTheme.colorScheme.error
-            )
-            Spacer(Modifier.width(8.dp))
-            Text(title, fontSize = 13.sp)
-        }
+        Text(title, fontSize = 12.sp)
         if (granted) {
-            Text("مفعّل", color = Color(0xFF2E7D32), fontSize = 12.sp)
+            Text("مفعّل", color = Color(0xFF2E7D32), fontSize = 11.sp)
         } else {
-            TextButton(onClick = onEnable) { Text("فعّل") }
+            TextButton(onClick = onEnable) { Text("فعّل", fontSize = 11.sp) }
         }
     }
 }
