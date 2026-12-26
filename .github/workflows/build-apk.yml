@@ -47,7 +47,7 @@ jobs:
         if: success()
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v2.0.0
-          name: NOVA AI v2.0.0
+          tag_name: v2.0.1
+          name: NOVA AI v2.0.1
           body: "NOVA AI - Android agent with live screen sharing, accessibility control and a Gemini key you enter in the app."
           files: out/NOVA-AI.apk
