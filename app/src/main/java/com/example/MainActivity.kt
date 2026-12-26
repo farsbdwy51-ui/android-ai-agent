@@ -1,5 +1,6 @@
 package com.example
 
+import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
@@ -49,6 +50,7 @@ import com.example.nova.ModelTester
 import com.example.nova.NovaAgent
 import com.example.nova.NovaBus
 import com.example.nova.NovaService
+import com.example.nova.NovaVoiceLoop
 import com.example.nova.NovaSettings
 import com.example.nova.NovaState
 import com.example.nova.ScreenShareService
@@ -109,6 +111,34 @@ fun NovaChatScreen() {
     val currentStep by NovaBus.currentStep.collectAsState()
 
     var input by remember { mutableStateOf("") }
+    var voiceMode by remember { mutableStateOf(false) }
+    val voiceState by NovaBus.voiceState.collectAsState()
+    val voiceLoop = remember {
+        NovaVoiceLoop(context) { text ->
+            if (text.isNotBlank()) {
+                if (settings.apiKey.isBlank() || settings.model.isBlank()) {
+                    NovaBus.say("user", text)
+                    NovaBus.say("error", "محتاج المفتاح والموديل الأول. افتح الإعدادات.")
+                } else {
+                    engine.start(text)
+                }
+            }
+        }
+    }
+    DisposableEffect(Unit) {
+        onDispose { voiceLoop.stop() }
+    }
+    val micPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            voiceLoop.start()
+            voiceMode = true
+            NovaBus.say("nova", "وضع الصوت شغال. اتكلم وأنا هنفذ وأرد عليك، ومن غير ما تلمس حاجة.")
+        } else {
+            NovaBus.say("error", "محتاج إذن المايك عشان أسمعك.")
+        }
+    }
     var showSettings by remember { mutableStateOf(false) }
     var showScreen by remember { mutableStateOf(true) }
     var tick by remember { mutableStateOf(0) }
@@ -239,8 +269,25 @@ fun NovaChatScreen() {
                     }
                 },
                 actions = {
+                    IconButton(onClick = {
+                        if (voiceMode) {
+                            voiceLoop.stop()
+                            voiceMode = false
+                            NovaBus.say("nova", "قفلت وضع الصوت.")
+                        } else {
+                            micPermission.launch(Manifest.permission.RECORD_AUDIO)
+                        }
+                    }) {
+                        Icon(
+                            Icons.Default.Mic,
+                            contentDescription = "وضع الصوت المستمر",
+                            tint = if (voiceMode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                     FilledIconButton(
                         onClick = {
+                            voiceLoop.stop()
+                            voiceMode = false
                             engine.stop("إيقاف طارئ")
                             context.startService(ScreenShareService.stopIntent(context))
                         },
@@ -336,6 +383,20 @@ fun NovaChatScreen() {
                     Text(if (showScreen) "إخفاء الشاشة" else "إظهار الشاشة", fontSize = 12.sp)
                 }
                 Spacer(Modifier.weight(1f))
+                if (voiceMode) {
+                    Text(
+                        when (voiceState) {
+                            "listening" -> "🎙 بيسمع"
+                            "thinking" -> "🤔 بيفكر"
+                            "speaking" -> "🔊 بيتكلم"
+                            else -> "🎙 وضع الصوت"
+                        },
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Spacer(Modifier.width(8.dp))
+                }
                 Text(
                     if (sharing) "الشاشة بتتشارك" else "الشاشة مش بتتشارك",
                     fontSize = 11.sp,
@@ -605,7 +666,7 @@ private fun SettingsDialog(
                 }
                 if (models.isNotEmpty()) {
                     Text("الموديل المختار: ${if (picked.isBlank()) "مفيش" else picked}", fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                    Text("دوس "اختبر" على أي موديل عشان تعرف شغال بمفتاحك ولا لأ.", fontSize = 11.sp)
+                    Text("دوس «اختبر» على أي موديل عشان تعرف شغال بمفتاحك ولا لأ.", fontSize = 11.sp)
                     models.forEach { model ->
                         Column(modifier = Modifier.fillMaxWidth()) {
                             Row(
@@ -697,6 +758,14 @@ private fun SettingsDialog(
                     singleLine = true,
                     label = { Text("أقصى عدد خطوات للمهمة (5 - 400)") }
                 )
+
+                HorizontalDivider()
+                Text("الذاكرة (على جهازك فقط)", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                Text("${settings.memoryCount()} حاجة محفوظة: أوامر سابقة وملاحظات تطبيقات.", fontSize = 11.sp)
+                OutlinedButton(onClick = {
+                    settings.clearMemory()
+                    NovaBus.say("nova", "مسحت الذاكرة.")
+                }) { Text("امسح الذاكرة", fontSize = 12.sp) }
 
                 HorizontalDivider()
                 Text("الأذونات", fontWeight = FontWeight.Bold, fontSize = 13.sp)
