@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">Android AI Agent</string>
+    <string name="app_name">NOVA AI</string>
     <string name="agent_status_idle">الوكيل في وضع الاستعداد</string>
     <string name="agent_status_running">الوكيل قيد التنفيذ...</string>
     <string name="agent_status_paused">الوكيل متوقف مؤقتاً</string>
@@ -15,4 +15,3 @@
     <string name="open_settings">فتح الإعدادات</string>
     <string name="action_log_title">سجل إجراءات الوكيل</string>
 </resources>
-
