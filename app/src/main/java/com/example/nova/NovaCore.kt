@@ -1,9 +1,11 @@
 package com.example.nova
 
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.speech.tts.TextToSpeech
+import android.speech.tts.Voice
 import android.util.Log
 import com.example.service.AndroidAgentAccessibilityService
 import kotlinx.coroutines.CoroutineScope
@@ -90,8 +92,20 @@ class NovaSettings(context: Context) {
         set(value) = sp.edit().putString("model", value.trim()).apply()
 
     var speakReplies: Boolean
-        get() = sp.getBoolean("speak", false)
+        get() = sp.getBoolean("speak", true)
         set(value) = sp.edit().putBoolean("speak", value).apply()
+
+    var voiceName: String
+        get() = sp.getString("voice_name", "") ?: ""
+        set(value) = sp.edit().putString("voice_name", value).apply()
+
+    var background: Boolean
+        get() = sp.getBoolean("background", true)
+        set(value) = sp.edit().putBoolean("background", value).apply()
+
+    var stepBudget: Int
+        get() = sp.getInt("step_budget", 60).coerceIn(5, 400)
+        set(value) = sp.edit().putInt("step_budget", value.coerceIn(5, 400)).apply()
 
     fun gestureAllowed(pkg: String): Boolean = sp.getBoolean("gesture_$pkg", false)
 
@@ -131,28 +145,96 @@ data class NovaAction(
     val done: Boolean = false
 )
 
-/** كلام قصير بالعربي (اختياري). */
+/** صوت عربي طبيعي: بيختار Google TTS لو موجود، وأعلى جودة صوت متاحة، ويحفظ اختيار المستخدم. */
 class NovaSpeaker(context: Context) {
+    private val appContext = context.applicationContext
+    private val settings = NovaSettings(appContext)
     private var tts: TextToSpeech? = null
     private var ready = false
 
     init {
         try {
-            tts = TextToSpeech(context.applicationContext) { status ->
-                if (status == TextToSpeech.SUCCESS) {
-                    val r = tts?.setLanguage(Locale("ar", "EG"))
-                    ready = r != TextToSpeech.LANG_MISSING_DATA && r != TextToSpeech.LANG_NOT_SUPPORTED
-                }
+            val googleEngine = "com.google.android.tts"
+            val hasGoogle = try {
+                appContext.packageManager.getLaunchIntentForPackage(googleEngine) != null
+            } catch (e: Exception) {
+                false
+            }
+            val listener = TextToSpeech.OnInitListener { status -> onInit(status) }
+            tts = if (hasGoogle) {
+                TextToSpeech(appContext, listener, googleEngine)
+            } else {
+                TextToSpeech(appContext, listener)
             }
         } catch (e: Exception) {
             Log.w("NOVA", "TTS init failed", e)
         }
     }
 
-    fun speak(text: String) {
-        if (!ready || text.isBlank()) return
+    private fun onInit(status: Int) {
+        if (status != TextToSpeech.SUCCESS) {
+            Log.w("NOVA", "TTS not available")
+            return
+        }
         try {
-            tts?.speak(text.take(160), TextToSpeech.QUEUE_FLUSH, null, "nova")
+            val result = tts?.setLanguage(Locale("ar", "EG"))
+            ready = result != TextToSpeech.LANG_MISSING_DATA && result != TextToSpeech.LANG_NOT_SUPPORTED
+            applyVoice()
+        } catch (e: Exception) {
+            Log.w("NOVA", "TTS language failed", e)
+        }
+    }
+
+    private fun applyVoice() {
+        val engine = tts ?: return
+        val wanted = settings.voiceName
+        if (wanted.isNotBlank()) {
+            try {
+                val match = engine.voices?.firstOrNull { it.name == wanted }
+                if (match != null) {
+                    engine.voice = match
+                    return
+                }
+            } catch (e: Exception) {
+                Log.w("NOVA", "voice select failed", e)
+            }
+        }
+        // أعلى جودة صوت عربي متاحة
+        try {
+            val best = engine.voices
+                ?.filter { it.locale.language == "ar" }
+                ?.sortedByDescending { it.quality }
+                ?.firstOrNull()
+            if (best != null) engine.voice = best
+        } catch (e: Exception) {
+            Log.w("NOVA", "best voice failed", e)
+        }
+    }
+
+    fun arabicVoices(): List<Voice> {
+        return try {
+            tts?.voices
+                ?.filter { it.locale.language == "ar" }
+                ?.sortedWith(compareByDescending<Voice> { it.quality }.thenBy { it.name })
+                ?: emptyList()
+        } catch (e: Exception) {
+            emptyList()
+        }
+    }
+
+    fun setVoice(name: String) {
+        settings.voiceName = name
+        applyVoice()
+    }
+
+    fun speak(text: String) {
+        if (text.isBlank()) return
+        if (!ready) {
+            NovaBus.log("WARN", "الصوت مش جاهز على الجهاز. اتأكد إن Google TTS متثبت ومنزّل صوت عربي.")
+            return
+        }
+        try {
+            tts?.speak(text.take(180), TextToSpeech.QUEUE_FLUSH, null, "nova")
         } catch (e: Exception) {
             Log.w("NOVA", "TTS speak failed", e)
         }
@@ -166,6 +248,61 @@ class NovaSpeaker(context: Context) {
         }
         tts = null
         ready = false
+    }
+}
+
+/** تنفيذ فوري لأوامر بسيطة زي "افتح المتصفح" من غير ما نسأل النموذج. */
+object QuickLaunch {
+    private val openPattern = Regex("^(?:افتح|افتحلي|شغّل|شغل|open|launch)\\s+(.+)$", RegexOption.IGNORE_CASE)
+
+    fun tryHandle(context: Context, command: String): String? {
+        val text = command.trim().trimEnd('؟', '?', '.', '!')
+        val match = openPattern.find(text) ?: return null
+        val target = match.groupValues[1].trim()
+        if (target.isEmpty()) return null
+
+        val browserWords = listOf("المتصفح", "متصفح", "الإنترنت", "الانترنت", "براوزر", "browser", "chrome", "كروم", "جوجل")
+        if (browserWords.any { target.contains(it, ignoreCase = true) }) {
+            return if (openBrowser(context)) "فتحت المتصفح." else null
+        }
+
+        val settingsWords = listOf("الإعدادات", "الاعدادات", "settings")
+        if (settingsWords.any { target.contains(it, ignoreCase = true) }) {
+            val intent = Intent(android.provider.Settings.ACTION_SETTINGS)
+            return if (launch(context, intent)) "فتحت الإعدادات." else null
+        }
+
+        val acc = com.example.service.AndroidAgentAccessibilityService.getInstance()
+        if (acc != null && acc.launchApp(target)) return "فتحت $target."
+        return null
+    }
+
+    private fun openBrowser(context: Context): Boolean {
+        try {
+            val pm = context.packageManager
+            for (pkg in listOf("com.android.chrome", "com.chrome.beta", "org.mozilla.firefox", "com.sec.android.app.sbrowser", "com.opera.browser")) {
+                val intent = pm.getLaunchIntentForPackage(pkg)
+                if (intent != null) {
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    if (launch(context, intent)) return true
+                }
+            }
+            val view = Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://www.google.com"))
+            view.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            return launch(context, view)
+        } catch (e: Exception) {
+            return false
+        }
+    }
+
+    private fun launch(context: Context, intent: Intent): Boolean {
+        return try {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(intent)
+            true
+        } catch (e: Exception) {
+            false
+        }
     }
 }
 
@@ -374,16 +511,18 @@ class GeminiBrain(private val settings: NovaSettings) {
             appendLine()
         }
         appendLine("قواعد إلزامية:")
-        appendLine("1) نفّذ خطوة واحدة فقط في كل رد، هي أفضل خطوة تالية. متكلمش كتير.")
-        appendLine("2) لو فيه عنصر واضح بنص، استخدم tapText بالنص الظاهر بالحرف.")
-        appendLine("3) لو مفيش نص واضح، استخدم tap بإحداثيات نسبة من 0 إلى 1 (x,y) بالنسبة لعرض وطول الشاشة.")
-        appendLine("4) للكتابة: اضغط على الحقل الأول (tapText) وبعدين type.")
-        appendLine("5) لو الهدف خلص فعلاً: type=\"done\".")
-        appendLine("6) لو محتاج قرار من المستخدم: type=\"ask\" واكتب السؤال في reason.")
-        appendLine("7) أي خطوة خطيرة (حذف، دفع فلوس، إرسال رسالة، إلغاء تثبيت، تغيير كلمة سر): risky=true.")
-        appendLine("8) في الألعاب التنافسية أونلاين: ممنوع أي غش أو تجاوز لمكافحة الغش. العب بقواعد اللعبة فقط.")
-        appendLine("9) لو التطبيق مش بيسمح بالتحكم (لعبة كانفس بدون عناصر وصفية): متدّعيش إنك بتتحكم، قول إن ده مش متاح أو اطلب تفعيل تحكم اللمس.")
-        appendLine("10) ضع في verify نص متوقع ظهوره بعد نجاح الخطوة (أو سيبها فاضية).")
+        appendLine("1) نفّذ خطوة واحدة فقط في كل رد. متكلمش كتير.")
+        appendLine("2) تنفيذ ذاتي: كمّل الخطوات الواضحة لوحدك من غير ما تسألني بين كل خطوة والتانية. اسأل بس عند خطوة خطيرة فعلاً.")
+        appendLine("3) فتح تطبيق أو لعبة أو إعداد: استخدم openApp بالاسم. المتصفح أو لينك: openApp \"chrome\" أو openUrl. متحاولش تفتح تطبيق بالضغط على أيقونات بإحداثيات إلا لو مفيش طريقة تانية.")
+        appendLine("4) لو فيه عنصر بنص واضح: tapText بالنص. لو مفيش: tap بإحداثيات نسبة من 0 إلى 1 بالنسبة لعرض وطول الشاشة.")
+        appendLine("5) للكتابة: اضغط على الحقل (tapText) وبعدين type.")
+        appendLine("6) لو الهدف خلص فعلاً: type=\"done\".")
+        appendLine("7) خطير = دفع أو شراء، حذف بيانات، إلغاء تثبيت، تحويل فلوس، تغيير كلمة سر أو إعدادات أمان. غير كده نفّذ على طول. ولو خطوة خطيرة: risky=true واكتب سبب قصير في reason — سطر واحد بدون محاضرات.")
+        appendLine("8) مترفضش ومتعتذرش عن طلبات عادية: فتح، بحث، تصفح، كتابة، إرسال جوه تطبيق، لعب. نفّذ.")
+        appendLine("9) لو الخطوة اللي فاتت فشلت: جرّب طريقة تانية — عنصر مختلف، إحداثيات من الصورة، ارجع (back) واختار طريق تاني، أو استنى ثانية وجرّب تاني. متوقفش.")
+        appendLine("10) في الألعاب التنافسية أونلاين: ممنوع الغش أو تجاوز مكافحة الغش. العب بقواعد اللعبة فقط.")
+        appendLine("11) لو مفيش أي طريقة للتحكم (لعبة كانفس من غير عناصر ولا صورة): قول كده بصراحة في reason.")
+        appendLine("12) ضع في verify نص متوقع ظهوره بعد نجاح الخطوة (أو سيبها فاضية).")
         appendLine()
         appendLine("رد بـ JSON فقط، بدون أي شرح خارجه، بالشكل:")
         appendLine("{\"type\":\"tap|tapText|type|swipe|scroll|openApp|openUrl|home|back|recents|wait|ask|done\",")
@@ -512,6 +651,16 @@ class NovaEngine(context: Context) {
         NovaBus.pendingConfirm.value = null
         NovaBus.currentGoal.value = clean
         NovaBus.say("user", clean)
+
+        val quick = QuickLaunch.tryHandle(appContext, clean)
+        if (quick != null) {
+            NovaBus.state.value = NovaState.DONE
+            NovaBus.log("OK", quick)
+            NovaBus.say("nova", quick)
+            if (settings.speakReplies) speaker.speak(quick)
+            return
+        }
+
         job = scope.launch { runLoop(clean) }
     }
 
@@ -524,6 +673,12 @@ class NovaEngine(context: Context) {
         NovaBus.currentStep.value = ""
         NovaBus.log("WARN", reason)
     }
+
+    fun arabicVoices(): List<Voice> = speaker.arabicVoices()
+
+    fun setVoice(name: String) = speaker.setVoice(name)
+
+    fun testVoice() = speaker.speak("أهلاً يا فارس، أنا نوفا، جاهز لأوامرك.")
 
     fun release() {
         try {
@@ -552,10 +707,12 @@ class NovaEngine(context: Context) {
         val history = mutableListOf<String>()
         var step = 0
         var lastTree = ""
+        var failuresInARow = 0
+        val budget = settings.stepBudget
 
-        while (step < 20 && !NovaBus.stopRequested) {
+        while (step < budget && !NovaBus.stopRequested) {
             step += 1
-            NovaBus.currentStep.value = "خطوة $step من 20"
+            NovaBus.currentStep.value = "خطوة $step من $budget"
             val tree = withContext(Dispatchers.Default) { acc.getScreenTreeForModel() }
             val pkg = withContext(Dispatchers.Default) { acc.foregroundPackage() } ?: ""
             NovaBus.foregroundApp.value = pkg
@@ -606,21 +763,31 @@ class NovaEngine(context: Context) {
                 else -> after != lastTree
             }
             lastTree = after
-            history.add(
-                "${describe(action)} => " + when {
-                    !ok -> "الإجراء اترفض"
-                    verified -> "نجح"
-                    else -> "اتنفذ لكن الشاشة متغيرتش زي المتوقع"
-                }
-            )
-            NovaBus.log(if (ok) "OK" else "WARN", history.last())
-            NovaBus.say(if (ok) "action" else "error", history.last())
+            val success = ok && verified
+            if (success) {
+                failuresInARow = 0
+                history.add("${describe(action)} => نجح")
+            } else {
+                failuresInARow += 1
+                history.add(
+                    "${describe(action)} => " + (if (!ok) "الإجراء اترفض" else "اتنفذ والشاشة متغيرتش زي المتوقع") +
+                        ". جرّب طريقة تانية: عنصر مختلف، إحداثيات من الصورة، أو back واختار طريق تاني."
+                )
+            }
+            NovaBus.log(if (success) "OK" else "WARN", history.last())
+            NovaBus.say(if (success) "action" else "error", history.last())
+
+            if (failuresInARow >= 6) {
+                NovaBus.state.value = NovaState.WAITING
+                NovaBus.say("nova", "٦ محاولات ورا بعض فشلت. قولي إيه اللي ظاهر عندك دلوقتي وأنا أكمل.")
+                return
+            }
         }
 
         if (NovaBus.stopRequested) {
             NovaBus.state.value = NovaState.STOPPED
         } else {
-            finish("وقفت بعد 20 خطوة. لو لسه محتاج تكمل، ابعت الأمر تاني.")
+            finish("وقفت بعد $step خطوة. لو لسه محتاج تكمل، قولي كمل.")
         }
     }
 
